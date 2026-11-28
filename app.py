@@ -2,7 +2,8 @@
 Retail Banking demo app - single file.
 
 Contains:
-  1. DB table creation + seed script   (runs on startup, or: python app.py --init-db)
+  1. DB table creation + seed script   (kept below as SQL COMMENTS - the tables already exist in Supabase;
+                                        on startup the app only verifies the connection and the tables)
   2. Main server (FastAPI + uvicorn)
   3. Two business APIs
        GET  /accounts/{account_number}   -> balance enquiry
@@ -39,7 +40,7 @@ Contains:
      After a person approves "Skip & Resume" (POST /admin/restart/batch_processing, the existing
      restart hook) the failing record is skipped and processing continues from the next record in
      a NEW file (batch_001.txt -> batch_002.txt -> ...). Files are never appended to after a failure.
-     Progress (checkpoint, lines, skipped records) lives in the Neon database only:
+     Progress (checkpoint, lines, skipped records) lives in the Supabase (Postgres) database only:
        batch_jobs / batch_lines / batch_skipped. No generated file is ever written to the server
      filesystem. Overlapping runs are prevented by an in-process lock, a DB lease and a unique
      "one active job" index. When a job completes, the final Excel workbook (processed + skipped
@@ -64,8 +65,12 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from logging.handlers import RotatingFileHandler
-from urllib.parse import urlparse
+from urllib.parse import unquote
 
+import psycopg2
+import psycopg2.extensions
+import psycopg2.extras
+import psycopg2.pool
 import requests
 import uvicorn
 from dotenv import load_dotenv
@@ -77,7 +82,8 @@ load_dotenv()
 # --------------------------------------------------------------------------
 # Config (.env)
 # --------------------------------------------------------------------------
-DATABASE_URL = os.environ["DATABASE_URL"]
+DATABASE_URL = os.environ["DATABASE_URL"]   # Supabase Postgres connection string (password URL-encoded, e.g. @ -> %40)
+DB_POOL_MAX = int(os.getenv("DB_POOL_MAX", "10"))   # max simultaneous Supabase connections used by this app
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8000"))
 LOG_DIR = os.getenv("LOG_DIR", "logs")
@@ -130,92 +136,163 @@ if not log.handlers:
     log.addHandler(_sh)
 
 # --------------------------------------------------------------------------
-# Database
+# Database (Supabase Postgres via psycopg2)
 # --------------------------------------------------------------------------
-# Neon SQL-over-HTTP: all queries go out as HTTPS (port 443), no Postgres port needed.
-NEON_SQL_URL = f"https://{urlparse(DATABASE_URL).hostname}/sql"
-_session = requests.Session()
+# Every sql() call runs ONE statement in its own autocommit transaction (same behaviour as the former
+# HTTP driver). Queries keep their $1, $2 ... placeholders and string parameters; they are translated to
+# psycopg2 named parameters here, so all SQL below stays exactly as it was.
+# Numbers / timestamps / jsonb come back as the raw Postgres TEXT (like the former driver returned them),
+# so API responses and the code below see the same value types as before.
+_RAW_TEXT_OIDS = (1082, 1083, 1114, 1184, 1186, 1700, 114, 3802)   # date, time, timestamp, timestamptz, interval, numeric, json, jsonb
+psycopg2.extensions.register_type(
+    psycopg2.extensions.new_type(_RAW_TEXT_OIDS, "RAW_TEXT", lambda value, cur: value))
+
+_PLACEHOLDER_RE = re.compile(r"\$(\d+)")
+_db_pool = None
+_db_pool_lock = threading.Lock()
+_db_slots = threading.BoundedSemaphore(DB_POOL_MAX)   # callers wait for a free connection instead of failing
+
+
+def _db_connect_kwargs(url):
+    """Parses DATABASE_URL (postgresql://user:password@host:port/dbname[?sslmode=..]).
+    Works with a URL-encoded password (AmsNexus%402026) and also with a plain '@' in the password."""
+    rest = url.split("://", 1)[1] if "://" in url else url
+    query = ""
+    if "?" in rest:
+        rest, query = rest.split("?", 1)
+    creds, _, hostpart = rest.rpartition("@")
+    user, _, password = creds.partition(":")
+    hostport, _, dbname = hostpart.partition("/")
+    host, _, port = hostport.partition(":")
+    opts = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+    return {
+        "host": host, "port": int(port or 5432), "user": unquote(user), "password": unquote(password),
+        "dbname": unquote(dbname) or "postgres", "sslmode": opts.get("sslmode", "require"),
+        "connect_timeout": 15, "keepalives": 1, "keepalives_idle": 30,
+        "keepalives_interval": 10, "keepalives_count": 3,
+    }
+
+
+def _get_pool():
+    global _db_pool
+    if _db_pool is None:
+        with _db_pool_lock:
+            if _db_pool is None:
+                _db_pool = psycopg2.pool.ThreadedConnectionPool(1, max(1, DB_POOL_MAX), **_db_connect_kwargs(DATABASE_URL))
+    return _db_pool
+
+
+def _convert_placeholders(query, params):
+    if not params:
+        return query, None
+    q = _PLACEHOLDER_RE.sub(lambda m: f"%(p{m.group(1)})s", query.replace("%", "%%"))
+    return q, {f"p{i}": v for i, v in enumerate(params, start=1)}
 
 
 def sql(query, params=None):
-    """Run one SQL statement over HTTPS. Returns the list of row dicts."""
-    r = _session.post(
-        NEON_SQL_URL,
-        headers={
-            "Neon-Connection-String": DATABASE_URL,
-            "Content-Type": "application/json",
-        },
-        json={"query": query, "params": params or []},
-        timeout=30,
-    )
-    if not r.ok:
-        raise RuntimeError(f"Neon HTTP {r.status_code}: {r.text[:300]}")
-    return r.json().get("rows", [])
+    """Run one SQL statement. Returns the list of row dicts (empty list when the statement returns no rows)."""
+    q, args = _convert_placeholders(query, params)
+    last_err = None
+    for _attempt in (1, 2):          # 2nd attempt = fresh connection after a dropped / stale one
+        _db_slots.acquire()
+        conn = None
+        try:
+            pool = _get_pool()
+            conn = pool.getconn()
+            conn.autocommit = True
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(q, args)
+                rows = [dict(r) for r in cur.fetchall()] if cur.description else []
+            pool.putconn(conn)
+            return rows
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
+            last_err = e
+            if conn is not None:
+                try:
+                    _get_pool().putconn(conn, close=True)
+                except Exception:
+                    pass
+        except Exception as e:
+            if conn is not None:
+                try:
+                    _get_pool().putconn(conn)
+                except Exception:
+                    pass
+            raise RuntimeError(f"Supabase DB error: {str(e)[:300]}") from e
+        finally:
+            _db_slots.release()
+    raise RuntimeError(f"Supabase DB connection error: {str(last_err)[:300]}")
 
 
-CREATE_TABLE_SQL = """
-CREATE TABLE IF NOT EXISTS accounts (
-    id             SERIAL PRIMARY KEY,
-    account_number VARCHAR(20) UNIQUE NOT NULL,
-    holder_name    VARCHAR(100) NOT NULL,
-    balance        NUMERIC(14,2) NOT NULL DEFAULT 0 CHECK (balance >= 0),
-    status         VARCHAR(10) NOT NULL DEFAULT 'ACTIVE',
-    last_txn_type  VARCHAR(10),
-    last_txn_amount NUMERIC(14,2),
-    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
-)
-"""
+# ---- SQL used to create the tables (ALREADY EXECUTED in the Supabase SQL editor - kept here for reference) ----
+#
+# -- 1. Main table
+# CREATE TABLE IF NOT EXISTS accounts (
+#     id              SERIAL PRIMARY KEY,
+#     account_number  VARCHAR(20) UNIQUE NOT NULL,
+#     holder_name     VARCHAR(100) NOT NULL,
+#     balance         NUMERIC(14,2) NOT NULL DEFAULT 0 CHECK (balance >= 0),
+#     status          VARCHAR(10) NOT NULL DEFAULT 'ACTIVE',
+#     last_txn_type   VARCHAR(10),
+#     last_txn_amount NUMERIC(14,2),
+#     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+#     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+# );
+#
+# -- 2. Batch-processing tables
+# CREATE TABLE IF NOT EXISTS batch_jobs (
+#     job_id           SERIAL PRIMARY KEY,
+#     status           VARCHAR(12) NOT NULL,          -- RUNNING | PAUSED | COMPLETED
+#     start_account_id INT NOT NULL DEFAULT 0,
+#     last_account_id  INT NOT NULL DEFAULT 0,        -- checkpoint: last accounts.id fully handled
+#     last_record_no   INT NOT NULL DEFAULT 0,        -- sequence number of the last handled record
+#     processed_count  INT NOT NULL DEFAULT 0,
+#     skipped_count    INT NOT NULL DEFAULT 0,
+#     next_file_no     INT NOT NULL DEFAULT 1,        -- file the next processed record goes into
+#     file_line_count  INT NOT NULL DEFAULT 0,        -- records already in that file
+#     failure          JSONB,                         -- details of the record the job is paused on
+#     owner            VARCHAR(40),                   -- lease owner (fencing token)
+#     lease_until      TIMESTAMPTZ,
+#     started_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+#     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+#     finished_at      TIMESTAMPTZ
+# );
+#
+# -- at most ONE active (RUNNING or PAUSED) job at any time -> overlapping jobs are impossible
+# CREATE UNIQUE INDEX IF NOT EXISTS ux_batch_one_active ON batch_jobs ((1)) WHERE status IN ('RUNNING','PAUSED');
+#
+# CREATE TABLE IF NOT EXISTS batch_lines (
+#     job_id     INT NOT NULL,
+#     record_no  INT NOT NULL,
+#     file_no    INT NOT NULL,
+#     account_id INT NOT NULL,
+#     line       TEXT NOT NULL,
+#     PRIMARY KEY (job_id, record_no)
+# );
+#
+# CREATE TABLE IF NOT EXISTS batch_skipped (
+#     job_id         INT NOT NULL,
+#     record_no      INT NOT NULL,
+#     account_id     INT NOT NULL,
+#     account_number TEXT,
+#     column_name    TEXT,
+#     value_shown    TEXT,
+#     issue          TEXT,
+#     failed_at      TIMESTAMPTZ,
+#     skipped_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+#     PRIMARY KEY (job_id, record_no)
+# );
+#
+# -- 3. Seed data
+# INSERT INTO accounts (account_number, holder_name, balance) VALUES
+#     ('ACC1001', 'Aarav Sharma', 25000),
+#     ('ACC1002', 'Priya Das',    48000),
+#     ('ACC1003', 'Rohan Mehta',  12500),
+#     ('ACC1004', 'Ananya Roy',   90000),
+#     ('ACC1005', 'Karan Singh',   5000)
+# ON CONFLICT (account_number) DO NOTHING;
 
-# Batch-processing tables (one statement per entry - Neon HTTP runs one statement per call)
-BATCH_DDL = [
-    """
-    CREATE TABLE IF NOT EXISTS batch_jobs (
-        job_id           SERIAL PRIMARY KEY,
-        status           VARCHAR(12) NOT NULL,          -- RUNNING | PAUSED | COMPLETED
-        start_account_id INT NOT NULL DEFAULT 0,
-        last_account_id  INT NOT NULL DEFAULT 0,        -- checkpoint: last accounts.id fully handled
-        last_record_no   INT NOT NULL DEFAULT 0,        -- sequence number of the last handled record
-        processed_count  INT NOT NULL DEFAULT 0,
-        skipped_count    INT NOT NULL DEFAULT 0,
-        next_file_no     INT NOT NULL DEFAULT 1,        -- file the next processed record goes into
-        file_line_count  INT NOT NULL DEFAULT 0,        -- records already in that file
-        failure          JSONB,                         -- details of the record the job is paused on
-        owner            VARCHAR(40),                   -- lease owner (fencing token)
-        lease_until      TIMESTAMPTZ,
-        started_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-        updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-        finished_at      TIMESTAMPTZ
-    )
-    """,
-    # at most ONE active (RUNNING or PAUSED) job at any time -> overlapping jobs are impossible
-    "CREATE UNIQUE INDEX IF NOT EXISTS ux_batch_one_active ON batch_jobs ((1)) WHERE status IN ('RUNNING','PAUSED')",
-    """
-    CREATE TABLE IF NOT EXISTS batch_lines (
-        job_id     INT NOT NULL,
-        record_no  INT NOT NULL,
-        file_no    INT NOT NULL,
-        account_id INT NOT NULL,
-        line       TEXT NOT NULL,
-        PRIMARY KEY (job_id, record_no)
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS batch_skipped (
-        job_id         INT NOT NULL,
-        record_no      INT NOT NULL,
-        account_id     INT NOT NULL,
-        account_number TEXT,
-        column_name    TEXT,
-        value_shown    TEXT,
-        issue          TEXT,
-        failed_at      TIMESTAMPTZ,
-        skipped_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-        PRIMARY KEY (job_id, record_no)
-    )
-    """,
-]
-
+# Account numbers used by the periodic client (same as the seed data above)
 SEED_ACCOUNTS = [
     ("ACC1001", "Aarav Sharma", 25000),
     ("ACC1002", "Priya Das", 48000),
@@ -224,23 +301,17 @@ SEED_ACCOUNTS = [
     ("ACC1005", "Karan Singh", 5000),
 ]
 
+_REQUIRED_TABLES = ("accounts", "batch_jobs", "batch_lines", "batch_skipped")
+
 
 def init_db():
-    """Table creation script + seed data (idempotent)."""
-    sql(CREATE_TABLE_SQL)
-    params, values = [], []
-    for i, (acc, name, bal) in enumerate(SEED_ACCOUNTS):
-        values.append(f"(${i*3+1}, ${i*3+2}, ${i*3+3})")
-        params += [acc, name, str(bal)]
-    sql(
-        "INSERT INTO accounts (account_number, holder_name, balance) VALUES "
-        + ", ".join(values)
-        + " ON CONFLICT (account_number) DO NOTHING",
-        params,
-    )
-    for stmt in BATCH_DDL:
-        sql(stmt)
-    log.info("DB ready (via Neon HTTP): table 'accounts' exists and seed data present; batch tables ready")
+    """Startup check (python app.py --init-db runs the same check). The tables were created with the SQL
+    kept in the comments above, so this only verifies the connection and that every table exists."""
+    sql("SELECT 1 AS ok")
+    missing = [t for t in _REQUIRED_TABLES if not sql("SELECT to_regclass($1) AS t", [t])[0]["t"]]
+    if missing:
+        raise RuntimeError(f"Supabase tables missing: {', '.join(missing)} - run the SQL kept in the comments of app.py")
+    log.info("DB ready (via Supabase Postgres): table 'accounts' exists; batch tables ready")
 
 
 # --------------------------------------------------------------------------
