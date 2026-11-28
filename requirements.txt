@@ -4,3 +4,4 @@ python-dotenv
 requests
 pydantic
 openpyxl
+psycopg2-binary
